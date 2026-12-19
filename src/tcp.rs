@@ -97,6 +97,75 @@ impl DerefMut for DynTcpStream {
     }
 }
 
+/// Qianchen Desk: for some destinations (our relay), the interface the connection must leave
+/// from, bypassing a VPN's TUN adapter. Set by the app; returns the interface index.
+pub static DIRECT_ROUTE: std::sync::RwLock<Option<fn(&SocketAddr) -> Option<u32>>> =
+    std::sync::RwLock::new(None);
+
+/// Send through interface `index` whatever the routing table says (VPN TUN default routes).
+#[allow(unused_variables)]
+fn bind_to_interface(socket: &TcpSocket, index: u32) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        let r = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            &index as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        );
+        return if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    }
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        }
+        const IPPROTO_IP: i32 = 0;
+        const IP_UNICAST_IF: i32 = 31;
+        // The interface index in network byte order.
+        let v = index.to_be();
+        let r = setsockopt(
+            socket.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            &v as *const u32 as *const u8,
+            4,
+        );
+        return if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    }
+    #[allow(unreachable_code)]
+    Err(io::Error::new(ErrorKind::Unsupported, "bind to interface"))
+}
+
+/// Connect through the physical interface when the app asked for it; None to use the default
+/// route (no rule for this destination, or the direct attempt failed).
+async fn connect_direct_route(remote_addr: SocketAddr, ms_timeout: u64) -> Option<tokio::net::TcpStream> {
+    let route = (*DIRECT_ROUTE.read().unwrap())?;
+    let index = route(&remote_addr)?;
+    let socket = match remote_addr {
+        SocketAddr::V4(..) => TcpSocket::new_v4().ok()?,
+        SocketAddr::V6(..) => return None,
+    };
+    if let Err(e) = bind_to_interface(&socket, index) {
+        log::debug!("direct route to {remote_addr} via interface {index}: {e}");
+        return None;
+    }
+    match super::timeout(ms_timeout.min(3000), socket.connect(remote_addr)).await {
+        Ok(Ok(stream)) => {
+            log::info!("connected to {remote_addr} directly through interface {index}");
+            Some(stream)
+        }
+        other => {
+            log::warn!("direct route to {remote_addr} via interface {index} failed: {:?}", other.map(|r| r.err()));
+            None
+        }
+    }
+}
+
 pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpSocket, std::io::Error> {
     let socket = match addr {
         std::net::SocketAddr::V4(..) => TcpSocket::new_v4()?,
@@ -122,6 +191,18 @@ impl FramedStream {
         ms_timeout: u64,
     ) -> ResultType<Self> {
         for remote_addr in lookup_host(&remote_addr).await? {
+            if local_addr.is_none() {
+                if let Some(stream) = connect_direct_route(remote_addr, ms_timeout).await {
+                    stream.set_nodelay(true).ok();
+                    let addr = stream.local_addr()?;
+                    return Ok(Self(
+                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                        addr,
+                        None,
+                        0,
+                    ));
+                }
+            }
             let local = if let Some(addr) = local_addr {
                 addr
             } else {
