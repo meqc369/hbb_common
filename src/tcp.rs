@@ -107,7 +107,7 @@ fn bind_to_interface(socket: &TcpSocket, index: u32) -> io::Result<()> {
     #[cfg(unix)]
     let raw = std::os::unix::io::AsRawFd::as_raw_fd(socket) as u64;
     #[cfg(windows)]
-    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket);
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket) as u64;
     bind_raw_to_interface(raw, index)
 }
 
@@ -171,7 +171,7 @@ pub fn udp_direct_route(socket: &tokio::net::UdpSocket, peer: &SocketAddr) {
     #[cfg(unix)]
     let raw = std::os::unix::io::AsRawFd::as_raw_fd(socket) as u64;
     #[cfg(windows)]
-    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket);
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket) as u64;
     match bind_raw_to_interface(raw, index) {
         Ok(()) => log::info!("udp to {peer} directly through interface {index}"),
         Err(e) => log::debug!("udp direct route to {peer} via interface {index}: {e}"),
