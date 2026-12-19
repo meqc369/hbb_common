@@ -103,13 +103,21 @@ pub static DIRECT_ROUTE: std::sync::RwLock<Option<fn(&SocketAddr) -> Option<u32>
     std::sync::RwLock::new(None);
 
 /// Send through interface `index` whatever the routing table says (VPN TUN default routes).
-#[allow(unused_variables)]
 fn bind_to_interface(socket: &TcpSocket, index: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    let raw = std::os::unix::io::AsRawFd::as_raw_fd(socket) as u64;
+    #[cfg(windows)]
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket);
+    bind_raw_to_interface(raw, index)
+}
+
+/// `bind_to_interface` for any IPv4 socket, TCP or UDP, by its raw handle.
+#[allow(unused_variables)]
+pub(crate) fn bind_raw_to_interface(raw: u64, index: u32) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     unsafe {
-        use std::os::unix::io::AsRawFd;
         let r = libc::setsockopt(
-            socket.as_raw_fd(),
+            raw as i32,
             libc::IPPROTO_IP,
             libc::IP_BOUND_IF,
             &index as *const u32 as *const libc::c_void,
@@ -119,7 +127,6 @@ fn bind_to_interface(socket: &TcpSocket, index: u32) -> io::Result<()> {
     }
     #[cfg(windows)]
     unsafe {
-        use std::os::windows::io::AsRawSocket;
         #[link(name = "ws2_32")]
         extern "system" {
             fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
@@ -129,7 +136,7 @@ fn bind_to_interface(socket: &TcpSocket, index: u32) -> io::Result<()> {
         // The interface index in network byte order.
         let v = index.to_be();
         let r = setsockopt(
-            socket.as_raw_socket() as usize,
+            raw as usize,
             IPPROTO_IP,
             IP_UNICAST_IF,
             &v as *const u32 as *const u8,
@@ -139,6 +146,36 @@ fn bind_to_interface(socket: &TcpSocket, index: u32) -> io::Result<()> {
     }
     #[allow(unreachable_code)]
     Err(io::Error::new(ErrorKind::Unsupported, "bind to interface"))
+}
+
+/// Qianchen Desk: cleared while UDP through the physical interface gets no answers (a network
+/// that only lets the VPN out); UDP then takes the default route again.
+pub static UDP_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Send this UDP socket's datagrams to `peer` through the physical interface when the app asked
+/// for that destination: the rendezvous registration and the hole punching then see this
+/// network's own NAT, not the VPN's, which takes no UDP to our server or punches nothing.
+pub fn udp_direct_route(socket: &tokio::net::UdpSocket, peer: &SocketAddr) {
+    if !UDP_DIRECT.load(std::sync::atomic::Ordering::Relaxed) || !peer.is_ipv4() {
+        return;
+    }
+    if !matches!(socket.local_addr(), Ok(SocketAddr::V4(..))) {
+        return;
+    }
+    let Some(route) = *DIRECT_ROUTE.read().unwrap() else {
+        return;
+    };
+    let Some(index) = route(peer) else {
+        return;
+    };
+    #[cfg(unix)]
+    let raw = std::os::unix::io::AsRawFd::as_raw_fd(socket) as u64;
+    #[cfg(windows)]
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket);
+    match bind_raw_to_interface(raw, index) {
+        Ok(()) => log::info!("udp to {peer} directly through interface {index}"),
+        Err(e) => log::debug!("udp direct route to {peer} via interface {index}: {e}"),
+    }
 }
 
 /// Connect through the physical interface when the app asked for it; None to use the default

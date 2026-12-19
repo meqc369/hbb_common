@@ -230,6 +230,7 @@ pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, Soc
     let peer_addr = test_target(target).await?;
     let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
     let socket = UdpSocket::bind(local_addr).await?;
+    crate::tcp::udp_direct_route(&socket, &peer_addr);
     Ok((Arc::new(socket), peer_addr))
 }
 
@@ -243,6 +244,7 @@ pub async fn new_direct_udp_for_unverified(
     let peer_addr = super::timeout(1000, resolve_target(target)).await??;
     let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
     let socket = UdpSocket::bind(local_addr).await?;
+    crate::tcp::udp_direct_route(&socket, &peer_addr);
     Ok((Arc::new(socket), peer_addr))
 }
 
@@ -251,16 +253,17 @@ pub async fn new_udp_for(
     target: &str,
     ms_timeout: u64,
 ) -> ResultType<(FramedSocket, TargetAddr<'static>)> {
-    let (ipv4, target) = if NetworkType::Direct == Config::get_network_type() {
+    let (ipv4, target, direct) = if NetworkType::Direct == Config::get_network_type() {
         let addr = test_target(target).await?;
-        (addr.is_ipv4(), addr.into_target_addr()?)
+        (addr.is_ipv4(), addr.into_target_addr()?, Some(addr))
     } else {
-        (true, target.into_target_addr()?)
+        (true, target.into_target_addr()?, None)
     };
-    Ok((
-        new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?,
-        target.to_owned(),
-    ))
+    let socket = new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?;
+    if let (Some(addr), FramedSocket::Direct(s)) = (direct, &socket) {
+        crate::tcp::udp_direct_route(s.get_ref(), &addr);
+    }
+    Ok((socket, target.to_owned()))
 }
 
 async fn new_udp<T: ToSocketAddrs>(local: T, ms_timeout: u64) -> ResultType<FramedSocket> {
@@ -288,10 +291,11 @@ pub async fn rebind_udp_for(
     }
     let addr = test_target(target).await?;
     let v4 = addr.is_ipv4();
-    Ok(Some((
-        FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
-        addr.into_target_addr()?.to_owned(),
-    )))
+    let socket = FramedSocket::new(Config::get_any_listen_addr(v4)).await?;
+    if let FramedSocket::Direct(s) = &socket {
+        crate::tcp::udp_direct_route(s.get_ref(), &addr);
+    }
+    Ok(Some((socket, addr.into_target_addr()?.to_owned())))
 }
 
 #[cfg(test)]
